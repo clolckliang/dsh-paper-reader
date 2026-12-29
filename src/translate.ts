@@ -12,6 +12,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { collectAlignment } from './translation-alignment.js';
 import { listTranslationVersions, publishTranslationVersion, translationVariantPath } from './translation-versions.js';
 import { join, dirname, basename, extname, isAbsolute } from 'node:path';
+import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { dshHome } from "./library.js";
@@ -506,6 +507,13 @@ async function launch(ref: TranslatePaperRef, dataDir: string, endpoint: Transla
     const useDriver = Boolean(python) && existsSync(DRIVER_PATH);
     const cmd = useDriver && python ? python : bin;
     const args = useDriver ? [DRIVER_PATH, ...babelArgs] : babelArgs;
+    // Windows 会锁住已加载的 .pyd。每个任务独占临时目录，子进程退出后由宿主回收。
+    const useLayout = useDriver && process.platform === 'win32' && process.arch === 'x64'
+        && process.env.DPR_BABELDOC_ENGINE !== 'system' && basename(dirname(dirname(bin))) === '.venv-pdf2zh';
+    const layoutDir = useLayout ? await mkdtemp(join(tmpdir(), 'dpr-layout-')).catch((err) => {
+        console.warn('[dsh-paper-reader] 无法准备实验排版，沿用现有引擎', err);
+        return '';
+    }) : '';
     await new Promise<void>((resolveDone) => {
         if (task.cancelled || tasks.get(ref.pdfPath) !== task) {
             resolveDone();
@@ -533,6 +541,7 @@ async function launch(ref: TranslatePaperRef, dataDir: string, endpoint: Transla
                     ...stripBracketedIpv6Loopback(process.env),
                     HF_ENDPOINT: 'https://hf-mirror.com',
                     PYTHONIOENCODING: 'utf-8',
+                    DPR_LAYOUT_DIR: layoutDir,
                     DPR_SPLIT_TOKENS: String(options.splitTokens),
                     DPR_MAX_OUTPUT_TOKENS: String(options.maxOutputTokens),
                     // 版面检测推理设备：cpu=维持 babeldoc 原行为；dml/cuda/auto 交给驱动脚本
@@ -725,6 +734,9 @@ async function launch(ref: TranslatePaperRef, dataDir: string, endpoint: Transla
         }
         child.on('error', (err) => end(null, err));
         child.on('close', (code: number | null) => end(code, null));
+    }).finally(async () => {
+        if (layoutDir) await rm(layoutDir, { recursive: true, force: true, maxRetries: 3 })
+            .catch(err => console.warn('[dsh-paper-reader] 无法清理排版临时目录', err));
     });
 }
 

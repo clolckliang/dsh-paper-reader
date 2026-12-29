@@ -23,6 +23,7 @@
                          cpu=不干预，维持 babeldoc 原行为（上游只挑 CPU provider）；
                          dml=DirectML、cuda=CUDA、auto=按可用性挑（先 CUDA 后 DML）。
                          运行时缺对应 provider 或 session 建不起来时如实回落 CPU 并打日志。
+  DPR_BABELDOC_ENGINE=system  只使用环境内已安装的 BabelDOC，跳过内置实验排版
   DPR_DEBUG=1            额外把补丁动作打到 stderr
 """
 
@@ -428,10 +429,60 @@ def install_layout_device(providers: list) -> None:
         note(f"layout device patch installed ({providers})")
 
 
+LAYOUT_WHEEL = "babeldoc-0.8.2-cp311-abi3-win_amd64.whl"
+LAYOUT_SHA256 = "533cfd7827730884f0d3daea7d600a0e2556bf40ff73e0d2ecb2ff0f62fff611"
+
+
+def load_layout_engine() -> str:
+    """Load a verified build for this process only. Node owns the directory and DLL cleanup."""
+    root = os.environ.get("DPR_LAYOUT_DIR")
+    if not root or os.environ.get("DPR_BABELDOC_ENGINE") == "system":
+        return "system"
+
+    import hashlib
+    import importlib.metadata
+    import io
+    import sysconfig
+    import zipfile
+    from pathlib import Path
+
+    try:
+        if (sysconfig.get_platform() != "win-amd64" or sys.implementation.name != "cpython"
+                or not (3, 11) <= sys.version_info[:2] < (3, 15)
+                or sysconfig.get_config_var("Py_GIL_DISABLED")
+                or importlib.metadata.version("babeldoc") != "0.8.2"):
+            note("layout engine needs win-amd64 CPython 3.11–3.14 and BabelDOC 0.8.2, using installed engine")
+            return "system"
+        data = (Path(__file__).parent / "babeldoc-layout" / LAYOUT_WHEEL).read_bytes()
+        if hashlib.sha256(data).hexdigest() != LAYOUT_SHA256:
+            raise ValueError("layout wheel SHA-256 mismatch")
+        # Never import from the library or a shared cache. Do not reuse an old extraction.
+        target = Path(root) / "layout"
+        target.mkdir()
+        with zipfile.ZipFile(io.BytesIO(data)) as wheel:
+            wheel.extractall(target)
+        sys.path.insert(0, str(target))
+        try:
+            import babeldoc._rust_il as native
+            if not Path(native.__file__).is_relative_to(target):
+                raise ImportError("unexpected BabelDOC import path")
+        except Exception:
+            sys.path.pop(0)
+            for name in list(sys.modules):
+                if name == "babeldoc" or name.startswith("babeldoc."):
+                    del sys.modules[name]
+            raise
+        return "layout-f585598"
+    except Exception as exc:
+        note(f"layout engine unavailable, using installed engine: {exc!r}")
+        return "system"
+
+
 def main() -> int:
     _reconfigure_streams()
+    engine = load_layout_engine()
     layout_providers = resolve_layout_providers()
-    emit({"kind": "driver", "version": 1, "maxOutputTokens": MAX_OUT, "splitTokens": SPLIT_TOKENS,
+    emit({"kind": "driver", "engine": engine, "version": 1, "maxOutputTokens": MAX_OUT, "splitTokens": SPLIT_TOKENS,
           "layoutDevice": LAYOUT_DEVICE or "cpu", "layoutProviders": layout_providers})
     import asyncio
 
