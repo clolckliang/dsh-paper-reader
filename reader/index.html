@@ -5352,7 +5352,7 @@ function zoomAnchor(lv, x, y) {
   const b = div.getBoundingClientRect()
   return {lv,div,x,y,fx:(x-b.left)/b.width,fy:(y-b.top)/b.height}
 }
-function restoreZoomAnchor(a) {
+function restoreZoomAnchor(a, preview = false) {
   const b = a.div.getBoundingClientRect(), pane = a.lv.pane
   if (!b.width || !b.height) return
   const dx = b.left + b.width*a.fx - a.x, dy = b.top + b.height*a.fy - a.y
@@ -5362,7 +5362,7 @@ function restoreZoomAnchor(a) {
   // At a scroll boundary (including a centered page narrower than its pane),
   // preserve the remaining pointer offset instead of snapping to the margin.
   const sx = pane.scrollLeft - left - dx, sy = pane.scrollTop - top - dy
-  if (!a.fit && (Math.abs(sx)>1 || Math.abs(sy)>1)) {
+  if (preview && (Math.abs(sx)>1 || Math.abs(sy)>1)) {
     const lv = a.lv
     lv.shiftX = (lv.shiftX || 0) + sx
     lv.shiftY = (lv.shiftY || 0) + sy
@@ -5410,12 +5410,13 @@ function previewZoom(g) {
       box.style.transform = 'scale('+ratio+')'
     }
   }
-  for (const a of g.anchors) restoreZoomAnchor(a)
+  for (const a of g.anchors) restoreZoomAnchor(a, true)
 }
 async function commitZoom(g) {
   if (gesture !== g) return
   clearTimeout(g.timer)
   crafFn(g.frame)
+  const evidence = visibleEvidence(), seq = evidenceSeq
   gesture = null
   pausePreviews(false)
   clearTimeout(quietTimer)
@@ -5441,10 +5442,15 @@ async function commitZoom(g) {
     else zhZoom = g.target
   }
   for (const a of g.anchors) restoreZoomAnchor(a)
-  if (capture?.div) positionShot(capture)
   if (viewMode === 'split' && syncScroll && pageMode === 'scroll') alignSplit(splitCols().find(c => c.pane === g.source.pane))
+  if (capture?.div) positionShot(capture)
   const done = g.anchors.map(a => refreshPages(a.lv, true))
   await Promise.all(done)
+  // 只重绘仍有效的引文，避免 jumpTo 改变滚动位置或覆盖后来的引文。
+  if (!gesture && evidence && evidence === activeEvidence && seq === evidenceSeq &&
+      evidence.mode === viewMode && evidence.paper === current && !evidence.band.isConnected) {
+    await highlightEvidence(evidence.page, evidence.q, evidence.hints, true, true).catch(() => {})
+  }
   if (!gesture) {
     pumpPaint()
     for (const v of paneViews.values()) {
@@ -5477,10 +5483,8 @@ function setZoom(newScale, lv = primaryZoomView()) {
     pendingRerender = false
     return rerender()
   }
-  const evidence = visibleEvidence(), seq = evidenceSeq
   const g = beginZoom(lv,newScale)
-  if (lv === lazyView ? fitMode : zhFit) for (const a of g.anchors) a.fit = true
-  return commitZoom(g).then(() => replayEvidence(evidence,seq)).catch(() => {})
+  return commitZoom(g).catch(() => {})
 }
 function isEditing(el) {
   return el?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName)
@@ -5914,12 +5918,13 @@ async function previewCitation(topic, name, page, q, hints = {}) {
     kind: !zh && right.length ? (hints.chunk && result.retrieved ? 'excerpt' : 'exact') : result.kind };
 }
 
-async function highlightEvidence(page, q, hints, quiet) {
+async function highlightEvidence(page, q, hints, quiet, repaint = false) {
   const alive = evidenceGuard();
   const result = await resolveEvidence(page, q, hints, false, alive);
   if (!result || !alive() || !result.div.isConnected || result.div !== origPageNode(page)) return false;
   const { div, zhDiv, kind } = result;
   if (result.nearby !== undefined) {
+    if (repaint) return false;
     const pane = $('pdf-pane'), rect = div.getBoundingClientRect();
     pane.scrollTo({ top: pane.scrollTop + rect.top - pane.getBoundingClientRect().top +
       rect.height * result.nearby - pane.clientHeight / 2, behavior: 'instant' });
@@ -5942,6 +5947,10 @@ async function highlightEvidence(page, q, hints, quiet) {
     }
     return true;
   }
+  if (repaint) {
+    if (gesture) return false;
+    for (const node of [div, zhDiv]) node?.querySelector('.evidenceLayer')?.remove();
+  }
   let band = null;
   for (const [node, hits] of [[div, result.first], [zhDiv, result.second]]) {
     for (const hit of hits) {
@@ -5951,7 +5960,7 @@ async function highlightEvidence(page, q, hints, quiet) {
   }
   if (!band) return false;
   activeEvidence = { paper: current, mode: viewMode, page, q, hints, band };
-  centerEvidence(band);
+  if (!repaint) centerEvidence(band);
   if (!quiet) {
     const message = kind === 'excerpt' ? '已标出引用片段的节选，请核对上下文。' :
       kind === 'estimate' ? evidenceMessages.estimate :
@@ -5965,7 +5974,7 @@ async function highlightEvidence(page, q, hints, quiet) {
 /* 链接只携带页码和可选引文，语言由点击时的视图决定。 */
 async function jumpTo(page, q, options = {}) {
   const { replay = false, quiet = false, ...hints } = options;
-  if (!replay) beginCitationVisit();
+  if (!replay) { cancelZoom(); beginCitationVisit(); }
   else if (citationVisit) citationVisit = {};
   clearHighlights();
   const seq = evidenceSeq;
