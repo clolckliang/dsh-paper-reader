@@ -218,7 +218,7 @@ def split_text(text: str, limit_tokens: int) -> tuple[list[str], str]:
     return (pieces, joiner) if len(pieces) > 1 else ([text], "")
 
 
-def install_translation() -> None:
+def install_translation(pool=None):
     import logging
 
     import openai
@@ -256,7 +256,7 @@ def install_translation() -> None:
             extra_headers["X-DashScope-DataInspection"] = (
                 '{"input": "disable", "output": "disable"}'
             )
-        if OPENCODE_SESSION:
+        if OPENCODE_SESSION and not getattr(self, "_dpr_alternate", False):
             # OpenCode Go：稳定会话 ID（整篇翻译的每次 LLM 请求都带），用于路由与提示词缓存
             extra_headers["x-opencode-session"] = OPENCODE_SESSION
         extra_body = dict(getattr(self, "extra_body", {}) or {})
@@ -266,6 +266,8 @@ def install_translation() -> None:
             extra_body.pop("reasoning", None)
         # babeldoc 的 LLM 模式自己带完整提示词（[role]/[glossary] 模板），普通模式用 prompt()
         messages = [{"role": "user", "content": text}] if llm_mode else self.prompt(text)
+        if pool:
+            messages = pool.glossary(messages, text)
         kwargs = {"model": self.model, **options, "messages": messages, "extra_body": extra_body}
         if getattr(self, "_dpr_low_reasoning", False):
             # 常思考模型（如 glm-5.x）关不掉 thinking，但可以降推理强度：
@@ -275,7 +277,13 @@ def install_translation() -> None:
             kwargs["extra_headers"] = extra_headers
         if budget and not getattr(self, "_dpr_no_max_tokens", False):
             kwargs["max_tokens"] = int(budget)
-        response = self.client.chat.completions.create(**kwargs)
+        client = self.client
+        if pool:
+            pool.before_send()
+            client = client.with_options(max_retries=0)
+        response = client.chat.completions.create(**kwargs)
+        if pool:
+            pool.meter(response)
         self.update_token_count(response)
         choice = response.choices[0]
         return (choice.message.content or "").strip(), choice.finish_reason
@@ -298,7 +306,8 @@ def install_translation() -> None:
         retry=retry_if_exception(
             lambda exc: isinstance(exc, openai.RateLimitError) and not is_quota_exhausted(exc)
         ),
-        stop=stop_after_attempt(100),
+        stop=stop_after_attempt(1 if pool else 100),
+        reraise=True,
         wait=wait_exponential(multiplier=1, min=1, max=15),
         before_sleep=before_sleep_log(log, logging.WARNING),
     )
@@ -362,6 +371,8 @@ def install_translation() -> None:
         # babeldoc 0.6.4 的段落翻译走这条：原实现把 max_tokens 硬写成 2048
         return run(self, text, True, rate_limit_params)
 
+    if pool:
+        pool.install(OpenAITranslator, run, is_quota_exhausted)
     OpenAITranslator.do_translate = do_translate
     OpenAITranslator.do_llm_translate = do_llm_translate
     if DEBUG:
@@ -408,6 +419,39 @@ def resolve_layout_providers() -> list:
     return wanted + ["CPUExecutionProvider"]
 
 
+def guard_layout_session(session):
+    # Validate before YOLO filters boxes or converts a class id to int.
+    import numpy as np
+
+    original_run = session.run
+    cpu = False
+
+    def checked_run(*args, **kwargs):
+        nonlocal cpu
+        def valid(outputs):
+            return all(np.isfinite(x).all() for x in outputs
+                       if isinstance(x, np.ndarray) and x.dtype.kind == "f")
+
+        try:
+            outputs = original_run(*args, **kwargs)
+            if valid(outputs):
+                return outputs
+            raise ValueError("layout inference returned NaN or Infinity")
+        except Exception as exc:
+            if cpu:
+                raise
+            note(f"GPU layout inference failed ({type(exc).__name__}); retrying this page on CPU")
+            session.set_providers(["CPUExecutionProvider"])
+            cpu = True
+            outputs = original_run(*args, **kwargs)
+            if not valid(outputs):
+                raise ValueError("CPU layout inference returned NaN or Infinity") from exc
+            return outputs
+
+    session.run = checked_run
+    return session
+
+
 def install_layout_device(providers: list) -> None:
     if not providers:
         return
@@ -419,7 +463,12 @@ def install_layout_device(providers: list) -> None:
         # babeldoc 传进来的 providers 恒为 CPU-only；这里整体替换成 GPU 优先列表。
         # session 创建失败（驱动/CUDA DLL 缺失等）→ 退回 CPU 原样重试，别把翻译拖死。
         try:
-            return real_session(*args, **{**kwargs, "providers": providers})
+            if "DmlExecutionProvider" in providers and len(args) < 2 and hasattr(onnxruntime, "SessionOptions"):
+                options = kwargs.get("sess_options") or onnxruntime.SessionOptions()
+                options.enable_mem_pattern = False
+                options.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+                kwargs["sess_options"] = options
+            return guard_layout_session(real_session(*args, **{**kwargs, "providers": providers}))
         except Exception as exc:
             note(f"GPU InferenceSession failed ({exc!r}); falling back to CPU")
             return real_session(*args, **{**kwargs, "providers": ["CPUExecutionProvider"]})
@@ -480,16 +529,32 @@ def load_layout_engine() -> str:
 
 def main() -> int:
     _reconfigure_streams()
+    if os.getenv("DPR_CONTROL") and sys.argv[1:2] != ["--dpr-prewarm"]:
+        from dpr_volumes import child_guard, translate_volumes
+        if os.getenv("DPR_HEARTBEAT"):
+            child_guard()
+        else:
+            result = translate_volumes(emit)
+            if result is not None:
+                return result
     engine = load_layout_engine()
     layout_providers = resolve_layout_providers()
+    if sys.argv[1:2] == ["--dpr-prewarm"]:
+        install_layout_device(layout_providers)
+        from dpr_resume import prewarm
+        return prewarm(engine, sys.argv[2], sys.argv[3])
     emit({"kind": "driver", "engine": engine, "version": 1, "maxOutputTokens": MAX_OUT, "splitTokens": SPLIT_TOKENS,
           "layoutDevice": LAYOUT_DEVICE or "cpu", "layoutProviders": layout_providers})
     import asyncio
 
+    pool = None
     try:
         install_progress()
-        install_translation()
         install_layout_device(layout_providers)
+        if os.getenv("DPR_CONTROL"):
+            from dpr_resume import setup
+            pool = setup(engine, emit)
+        install_translation(pool)
     except Exception as exc:  # 补丁失败也要能翻：退回原版 babeldoc
         note(f"patch failed, falling back to plain babeldoc: {exc!r}")
 
@@ -497,6 +562,8 @@ def main() -> int:
 
     try:
         asyncio.run(bmain.main())
+        if pool:
+            pool.report(True)
     except SystemExit as exc:
         emit({"kind": "exit", "code": exc.code if isinstance(exc.code, int) else 1})
         return exc.code if isinstance(exc.code, int) else 1
