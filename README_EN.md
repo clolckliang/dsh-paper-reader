@@ -15,15 +15,17 @@
   <a href="docs/demo.mp4">26-second video</a> · <a href="docs/screenshot-reading.png">Workspace</a> · <a href="docs/screenshot-default.png">Default view</a>
 </p>
 
-## Zoom and ask about a region
+## Zoom
 
 Hold **Ctrl (or ⌘) and scroll** to zoom around the pointer from 10% to 300%. Ctrl+0 fits the page width. Ctrl+= and Ctrl+- change the zoom. The split-view sync switch controls both scrolling and zooming. Turn it off to enlarge the translation independently. The four dark presets retain your selected level and increase contrast for fine strokes.
+
+## Ask with a screenshot
 
 Click **Ask with a screenshot** in the toolbar. Drag a rectangle on one page of the original, translation, bilingual PDF or either split pane. Type a question and send it. Redraw to adjust the crop or press Esc to cancel. The preview and attachment reflect the PDF’s current color mode. DSH sends the image with your question to the conversation and model. The plugin saves no copy in the paper library or notes. Only select content you are willing to share with the model. Text questions remain available on hosts without image support.
 
 ## Install
 
-Current version **[v1.21.0](https://www.npmjs.com/package/@ggboy123/dsh-paper-reader)**. Supports dsh 0.2.x from 0.2.0-rc.2, 0.3.x from 0.3.0-rc.1, and 0.4.x from 0.4.0-rc.1.
+Current version **[v1.22.0](https://www.npmjs.com/package/@ggboy123/dsh-paper-reader)**. Supports dsh 0.2.x from 0.2.0-rc.2, 0.3.x from 0.3.0-rc.1, and 0.4.x from 0.4.0-rc.1.
 
 1. Sign in to the [DeepSeek desktop app](https://www.deepseek.com/download/), open **Plugins → Add plugin** in the sidebar and paste the package name.
 

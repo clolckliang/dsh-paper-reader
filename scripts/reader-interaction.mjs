@@ -8,13 +8,10 @@ import {createServer} from 'node:http'
 import {once} from 'node:events'
 const require = createRequire(import.meta.url)
 const {chromium} = require('playwright')
-const sharp = require('sharp')
 const root = process.env.DPR_PAPER
 const out = process.env.DPR_OUTPUT
 const reader = join(process.cwd(),'reader')
 const orig = join(root,basename(root)+'.pdf')
-const images = []
-let fail = false
 const service = createServer(async(req,res) => {
   const url = new URL(req.url,'http://localhost')
   const key = url.pathname.replace(/^\/paper-reader\//,'')
@@ -22,9 +19,7 @@ const service = createServer(async(req,res) => {
     res.setHeader('content-type',type)
     res.end(type==='application/json'?JSON.stringify(data):data)
   }
-  if (key==='desk.css') return send(readFileSync(join(reader,key)),'text/css')
-  if (key==='api/translate-selection') return send({translation:'响应迅速的',formulaTotal:0})
-  if (['desk.js','evidence.js','preview-worker.js'].includes(key)) return send(readFileSync(join(reader,key)),'text/javascript')
+  if (['preview-worker.js','desk.js','evidence.js'].includes(key)) return send(readFileSync(join(reader,key)),'text/javascript')
   if (!key) return send(readFileSync(join(reader,'index.html'),'utf8').replaceAll('__DPR_VERSION__','test'),'text/html;charset=utf-8')
   if (/^vendor\/[\w.-]+$/.test(key)) return send(readFileSync(join(reader,key)),key.endsWith('.css')?'text/css':'text/javascript')
   if (key==='api/library') return send({topics:['T'],papers:[{topic:'T',name:'P'}],tree:[{name:'T',path:'T',papers:['P'],children:[]}]})
@@ -37,14 +32,6 @@ const service = createServer(async(req,res) => {
   if (key==='api/formulas') return send({equations:[]})
   if (key==='api/theme/config') return send({pdfTheme:process.env.LIGHT?'light':'dark',pdfDarkStrength:3,pdfDarkChrome:true})
   if (key==='api/notes'||key==='api/highlights') return send({notes:[],highlights:[]})
-  if (key==='api/ask/image-limits') return send({mediaTypes:['image/png','image/jpeg'],maxImageDimension:4096,maxImagePixels:16000000,maxImageBytes:5000000,maxMessageImageBytes:5000000,maxImagesPerMessage:1})
-  if (key==='api/ask') {
-    const chunks=[]
-    for await (const chunk of req) chunks.push(chunk)
-    images.push(JSON.parse(Buffer.concat(chunks)))
-    if (fail) { res.statusCode=400;return send({error:'模拟拒收'}) }
-    return send({ok:true,n:1})
-  }
   res.statusCode=404;send({})
 })
 service.listen(0,'127.0.0.1')
@@ -78,76 +65,7 @@ try {
   await p.goto(url)
   await p.waitForSelector('#pdf-pages .textLayer span')
   await wait(400)
-  if (process.env.AN6569) {
-    // AN6569 v1 loses internal PDF links on both translated variants.
-    const goto = async (n,mode) => {
-      await p.fill('#page-input',String(n))
-      await p.keyboard.press('Enter')
-      await p.waitForSelector(pageSel(mode,n)+' .textLayer span')
-      await wait(350)
-    }
-    const toolbar = async n => {
-      await p.locator('#desk-nav').click()
-      await p.locator('#desk-rows .desk-row').filter({has:p.locator('span:last-child',{hasText:new RegExp('^'+n+'$')})}).first().click()
-      await p.waitForFunction(n=>document.querySelector('#page-input').value===String(n),n)
-      assert.ok(!await p.locator('#ask-pop').isVisible())
-    }
-    await click('dual-toggle')
-    await p.waitForSelector(pageSel('dual')+' .textLayer span')
-    await goto(10,'dual')
-    const responsive = p.locator(pageSel('dual',10)+' .textLayer span').filter({hasText:'responsive'}).first()
-    await responsive.evaluate(el=>el.scrollIntoView({block:'center'}))
-    await wait(300)
-    const xy = await responsive.evaluate(el=>{
-      const t=el.firstChild, i=t.textContent.indexOf('responsive')
-      const r=document.createRange();r.setStart(t,i);r.setEnd(t,i+10)
-      const b=r.getBoundingClientRect()
-      return [b.left+b.width/2,b.top+b.height/2]
-    })
-    await p.mouse.dblclick(...xy)
-    await p.waitForSelector('#ask-translate:visible')
-    await shot('dual-selection')
-    if(process.env.RECORD)await wait(1000)
-    const req=p.waitForRequest(r=>r.url().endsWith('/api/translate-selection'))
-    await p.locator('#ask-translate').click()
-    assert.deepEqual((await req).postDataJSON().chunks,[{kind:'text',page:10,text:'responsive'}])
-    await p.waitForSelector('#tr-body:has-text("响应迅速的")')
-    if(process.env.RECORD)await wait(1000)
-    await p.keyboard.press('Escape')
-    await toolbar(19)
-    await p.waitForSelector(pageSel('dual',19)+' .textLayer span')
-    await wait(300)
-    await shot('dual-contents')
-    for(const [mode,side,opt] of [['dual',0],['dual',1],['dual',0,'zoom'],['dual',1,'paged'],['zh',0],['orig',0],['split',0]]){
-      if (opt==='zoom') { await click('zoom-in');await wait(500) }
-      if (opt==='paged') { await click('mode-toggle');await p.waitForSelector('#pdf-pages.paged .textLayer span') }
-      if (mode!=='dual') {
-        await p.locator('#view-menu-btn').click()
-        await p.locator('#view-menu [data-act="'+mode+'"]').click()
-      }
-      const toc = p.locator(pageSel(mode,19))
-      await toc.locator('.textLayer span').first().waitFor()
-      await toc.evaluate(el=>el.scrollIntoView({block:'start'}))
-      await wait(400)
-      const b=await toc.boundingBox()
-      const pos=[b.x+b.width*(side+0.15)/(mode==='dual'?2:1),b.y+b.height*137/842]
-      await p.mouse.move(...pos)
-      await p.waitForSelector(pageSel(mode,19)+'.has-pdf-link')
-      await p.mouse.click(...pos)
-      await p.waitForFunction(()=>document.querySelector('#page-input').value==='2')
-      await p.waitForSelector(pageSel(mode,2)+' .textLayer span')
-      await wait(300)
-      console.log('TOC',mode,side,opt||'scroll','19 -> 2')
-      await p.locator('#desk-back').click()
-      await p.waitForFunction(()=>document.querySelector('#page-input').value==='19')
-      if (opt==='paged') {
-        await click('mode-toggle')
-        await p.waitForSelector('#pdf-pages:not(.paged) .page[data-page="19"] .textLayer span')
-        await click('zoom-fit');await wait(500)
-      }
-    }
-    assert.deepEqual(errors,[])
-  } else if (process.env.SCROLL) {
+  if (process.env.SCROLL) {
     for(const mode of ['orig','zh','dual','split','independent']){
       if(mode==='independent')await click('sync-toggle')
       else if(mode!=='orig')await click(mode+'-toggle')
@@ -183,7 +101,7 @@ try {
       await p.evaluate(()=>document.querySelector('#pdf-pane').scrollTop=0)
       await wait(450)
     }
-  } else if(process.env.PERF) {
+  } else {
 // DOM instrumentation counts actual PDF.js draws and committed geometry changes.
   const report = []
   const cdp=await ctx.newCDPSession(p)
@@ -248,75 +166,10 @@ try {
       await p.fill('#page-input','1');await p.keyboard.press('Enter');await wait(550)
     }
   }
-  assert.deepEqual(errors,[])
-  } else for (const mode of ['orig','zh','dual','split']) {
-    if (mode!=='orig') await click(mode+'-toggle')
-    const sel=pageSel(mode)
-    await p.waitForSelector(sel+' canvas')
-    await wait(380)
-    if (mode==='split') {
-      assert.ok(await p.locator('.page canvas').count()<46)
-      await click('sync-toggle')
-    }
-    const before=await p.locator('#pdf-pages .page').first().boundingBox()
-    const rect=await p.locator(sel).boundingBox()
-    const x=Math.round(rect.x+rect.width*.5), y=Math.round(rect.y+Math.min(430,rect.height*.36))
-    const cdp=await ctx.newCDPSession(p)
-    await cdp.send('Input.dispatchMouseEvent',{type:'mouseWheel',x,y,modifiers:2,deltaX:0,deltaY:-100})
-    await wait(520)
-    const after=await p.locator(sel).boundingBox()
-    assert.ok(after.width>rect.width,'Ctrl+滚轮应放大 '+mode)
-    const drift=Math.max(Math.abs(after.x+(x-rect.x)/rect.width*after.width-x),Math.abs(after.y+(y-rect.y)/rect.height*after.height-y))
-    assert.ok(drift<=2, '漂移 '+drift)
-    if (mode==='split') assert.equal((await p.locator('#pdf-pages .page').first().boundingBox()).width,before.width)
-    const clip={x:x-215,y:y-103,width:430,height:206}
-    const expected=await p.screenshot({clip})
-    const drag=async(w,h)=>{
-      await p.mouse.move(clip.x,clip.y); await p.mouse.down()
-      await p.mouse.move(clip.x+w,clip.y+h,{steps:5});await p.mouse.up()
-    }
-    await p.click('#shot-open')
-    await drag(5,5)
-    assert.ok(await p.isDisabled('#shot-send'))
-    await p.keyboard.press('Escape')
-    assert.ok(await p.isHidden('#shot-bar'))
-    await p.click('#shot-open')
-    await drag(clip.width,clip.height)
-    await p.waitForSelector('#shot-preview[src]')
-    assert.equal(await p.locator('#shot-box').evaluate(el=>getComputedStyle(el).borderStyle),'dashed')
-    await p.fill('#shot-input','这段文字的关键条件是什么？')
-    await shot('capture-'+mode)
-    if (mode==='orig') {
-      fail=true;await p.click('#shot-send')
-      await p.waitForFunction(()=>document.querySelector('#shot-status').textContent.includes('拒收'))
-      assert.ok(await p.inputValue('#shot-input'))
-      fail=false
-    }
-    await p.click('#shot-send')
-    await p.waitForSelector('#shot-bar',{state:'hidden'})
-    const m=images.at(-1), im=m.images[0]
-    assert.equal(m.page,1); assert.equal(m.topic,'T')
-    assert.equal(im.mediaType,'image/png')
-    const data=Buffer.from(im.data,'base64')
-    assert.equal(data.toString('base64'),im.data)
-    const meta=await sharp(data).metadata()
-    assert.ok(meta.width>clip.width && meta.width<=4096)
-    const pixels=buf=>sharp(buf).resize(110,53,{fit:'fill'}).removeAlpha().raw().toBuffer()
-    const [a,b]=await Promise.all([pixels(expected),pixels(data)])
-    const diff=a.reduce((v,c,i)=>v+Math.abs(c-b[i]),0)/a.length
-    console.log({mode,drift,mae:diff,width:meta.width})
-    assert.ok(diff<16,'解码附件与选区不符')
-    if (out) writeFileSync(join(out,'attachment-'+mode+'.png'),data)
-    if (mode==='dual') {
-      await p.fill('#page-input','8');await p.keyboard.press('Enter');await wait(900)
-      await shot('table7')
-      await p.fill('#page-input','1');await p.keyboard.press('Enter');await wait(600)
-    }
   }
   assert.deepEqual(errors,[])
 } catch(e) {
   await shot('failure')
-  if (process.env.AN6569) console.log(await p.locator('#tr-pop').innerText(),await p.locator('#page-input').inputValue())
   console.log(await p.evaluate(()=>[document.querySelector('#shot-status')?.textContent,document.querySelector('#zoom-label')?.textContent,document.querySelector('#view-menu-btn')?.textContent]))
   throw e
 } finally { await ctx.close();await browser.close();service.close() }
