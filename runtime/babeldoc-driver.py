@@ -218,6 +218,10 @@ def split_text(text: str, limit_tokens: int) -> tuple[list[str], str]:
     return (pieces, joiner) if len(pieces) > 1 else ([text], "")
 
 
+class TruncatedOutput(RuntimeError):
+    output_truncated = True
+
+
 def install_translation(pool=None):
     import logging
 
@@ -229,6 +233,24 @@ def install_translation(pool=None):
     from tenacity import wait_exponential
 
     from babeldoc.translator.translator import OpenAITranslator
+
+    if os.getenv("DPR_PAGE_MODE") == "reflow":
+        if not pool or pool.mode != "reflow" or not pool.replay:
+            raise RuntimeError("缺少重新排版所需的译文归档")
+
+        def offline(owner, text, *args, **kwargs):
+            if text is None:  # BabelDOC probes LLM support at startup.
+                return ""
+            pool.before_send()
+
+        pool.install(OpenAITranslator, offline, is_quota_exhausted)
+        OpenAITranslator.do_translate = offline
+        OpenAITranslator.do_llm_translate = offline
+        # The CLI requires a key and constructs a client even for cache hits.
+        # No usable SDK client should exist in this dedicated child process.
+        openai.OpenAI = lambda *args, **kwargs: None
+        sys.argv.extend(["--openai-api-key", "offline"])
+        return {}
 
     log = logging.getLogger("dpr.babeldoc")
 
@@ -316,26 +338,25 @@ def install_translation(pool=None):
 
     def split_translate(self, text, llm_mode, rate_limit_params, depth=0):
         """输出被截断/输入太长时的兜底：拆段翻译再拼回（占位符不平衡就不拆）。"""
-        fallback_budget = MAX_OUT if MAX_OUT > 0 else 0
-        if depth >= 2:
-            return send(self, text, fallback_budget, llm_mode, rate_limit_params)[0]
-        limit = max(400, SPLIT_TOKENS // (2**depth))
+        # LLM mode carries a complete prompt and possibly a JSON schema.
+        # Never split that envelope or return incomplete output as a cache hit.
+        if llm_mode or depth >= 2:
+            raise TruncatedOutput("模型输入或输出超出长度限制")
+        limit = max(100, min(SPLIT_TOKENS // (2**depth), rough_tokens(text) // 2))
         pieces, joiner = split_text(text, limit)
         if len(pieces) <= 1:
-            return send(self, text, fallback_budget, llm_mode, rate_limit_params)[0]
+            raise TruncatedOutput("无法安全拆分超长段落")
         stats["splits"] += 1
         note(f"long input split into {len(pieces)} pieces (depth={depth}, llm={llm_mode})")
         outputs = []
         for piece in pieces:
-            out, reason = send(
-                self, piece, budget_for(piece), llm_mode, rate_limit_params
-            )
-            if reason == "length":
-                out = split_translate(self, piece, llm_mode, rate_limit_params, depth + 1)
+            out = run(self, piece, llm_mode, rate_limit_params, depth + 1)
+            if not out:
+                raise ValueError("empty translation")
             outputs.append(out)
         return joiner.join(outputs)
 
-    def run(self, text, llm_mode, rate_limit_params):
+    def run(self, text, llm_mode, rate_limit_params, depth=0):
         if not isinstance(text, str) or not text.strip():
             return ""
         budget = budget_for(text)
@@ -352,16 +373,17 @@ def install_translation(pool=None):
             elif _TOO_LONG_RE.search(message):
                 stats["truncated"] += 1
                 note("endpoint says input too long, splitting")
-                return split_translate(self, text, llm_mode, rate_limit_params)
+                return split_translate(self, text, llm_mode, rate_limit_params, depth)
             else:
                 raise
         if reason == "length":
             stats["truncated"] += 1
-            note("output truncated (finish_reason=length)")
-            if budget < MAX_OUT:
+            if stats["truncated"] == 1:
+                note("output truncated (finish_reason=length), trying recovery")
+            if budget < MAX_OUT and not getattr(self, "_dpr_no_max_tokens", False):
                 out, reason = send(self, text, MAX_OUT, llm_mode, rate_limit_params)
             if reason == "length":
-                return split_translate(self, text, llm_mode, rate_limit_params)
+                return split_translate(self, text, llm_mode, rate_limit_params, depth)
         return out
 
     def do_translate(self, text, rate_limit_params=None):
@@ -529,12 +551,20 @@ def load_layout_engine() -> str:
 
 def main() -> int:
     _reconfigure_streams()
+    strict = any(k in os.environ for k in ("DPR_SELECTION", "DPR_PAGE_MODE", "DPR_REPLAY"))
+    if strict and not os.getenv("DPR_CONTROL"):
+        note("缺少翻译任务控制文件，已停止")
+        return 1
     if os.getenv("DPR_CONTROL") and sys.argv[1:2] != ["--dpr-prewarm"]:
-        from dpr_volumes import child_guard, translate_volumes
+        from dpr_volumes import VolumeTranslationError, child_guard, translate_volumes
         if os.getenv("DPR_HEARTBEAT"):
             child_guard()
         else:
-            result = translate_volumes(emit)
+            try:
+                result = translate_volumes(emit)
+            except VolumeTranslationError as exc:
+                note(str(exc))
+                return 1
             if result is not None:
                 return result
     engine = load_layout_engine()
@@ -549,6 +579,16 @@ def main() -> int:
 
     pool = None
     try:
+        mode = os.getenv("DPR_PAGE_MODE")
+        if "DPR_SELECTION" in os.environ or "DPR_PAGE_MODE" in os.environ:
+            if mode not in ("fill", "retry", "reflow"):
+                raise RuntimeError("缺少有效选页模式")
+            if "DPR_SELECTION" in os.environ:
+                with open(os.environ["DPR_SELECTION"], encoding="utf8") as selection:
+                    if json.load(selection)["mode"] != mode:
+                        raise RuntimeError("选页模式不一致")
+        if strict and not os.getenv("DPR_REPLAY"):
+            raise RuntimeError("缺少版本译文归档路径")
         install_progress()
         install_layout_device(layout_providers)
         if os.getenv("DPR_CONTROL"):
@@ -556,13 +596,24 @@ def main() -> int:
             pool = setup(engine, emit)
         install_translation(pool)
     except Exception as exc:  # 补丁失败也要能翻：退回原版 babeldoc
+        if strict:
+            if pool and pool.replay:
+                pool.replay.db.close()
+            note(f"翻译保护初始化失败，已停止：{exc}")
+            emit({"kind": "exit", "code": 1, "error": str(exc)})
+            return 1
         note(f"patch failed, falling back to plain babeldoc: {exc!r}")
 
-    import babeldoc.main as bmain
-
     try:
-        asyncio.run(bmain.main())
+        import babeldoc.main as bmain
+        try:
+            asyncio.run(bmain.main())
+        except SystemExit as exc:
+            if exc.code != 0:
+                raise
         if pool:
+            if pool.replay:
+                pool.replay.finish(pool.languages)
             pool.report(True)
     except SystemExit as exc:
         emit({"kind": "exit", "code": exc.code if isinstance(exc.code, int) else 1})
@@ -573,6 +624,9 @@ def main() -> int:
         traceback.print_exc()
         emit({"kind": "exit", "code": 1, "error": f"{type(exc).__name__}: {exc}"})
         return 1
+    finally:
+        if pool and pool.replay:
+            pool.replay.db.close()
     emit({"kind": "exit", "code": 0})
     return 0
 

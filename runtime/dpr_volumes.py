@@ -1,8 +1,10 @@
 """Bounded PDF translation. One short-lived worker per volume, one journal per plan."""
 
+from contextlib import ExitStack
 import gc
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,6 +16,9 @@ from importlib.metadata import version
 import pymupdf as fitz
 from dpr_resume import digest, key
 
+from dpr_selection import read_selection, validate_translation
+
+PAGE_SELECTION_V1 = True
 KINDS = ("mono", "dual")
 
 
@@ -35,13 +40,21 @@ def split(source, first, stop, target):
         part.save(target, garbage=1, no_new_id=True)
 
 
-def merge(source, inputs, target, dual=False):
+def merge(source, inputs, target, dual=False, base=None, ranges=None):
     """Insert in document order, then restore navigation across volume boundaries."""
     with fitz.open() as out:
-        for path in inputs:
+        cursor = 0
+        for i, path in enumerate(inputs):
+            if base is not None:
+                first, stop = ranges[i]
+                if cursor < first:
+                    out.insert_pdf(base, from_page=cursor, to_page=first - 1, links=False, final=0)
+                cursor = stop
             with fitz.open(path) as part:
                 out.insert_pdf(part, links=False)
             fitz.TOOLS.store_shrink(80)
+        if base is not None and cursor < len(source):
+            out.insert_pdf(base, from_page=cursor, links=False)
         if len(out) != len(source):
             raise ValueError("分卷总页数与原文不一致")
         out.set_metadata(source.metadata)
@@ -329,11 +342,16 @@ class NextVolume:
         self.stop_process()
 
 
+class VolumeTranslationError(RuntimeError):
+    pass
+
+
 def supervise(
-    args, env, emit, ledger, first, stop, index, total, count, stats, ahead=None
+    args, env, emit, ledger, first, stop, index, total, count, stats, ahead=None, completed=None
 ):
     import threading
 
+    offset = first if completed is None else completed
     heartbeat = Path(env["DPR_HEARTBEAT"])
     heartbeat.touch()
     done = threading.Event()
@@ -349,6 +367,7 @@ def supervise(
     stage = None
     usage = {}
     failed = numeric_error = False
+    failures = []
     try:
         with subprocess.Popen(
             [sys.executable, *args],
@@ -390,10 +409,10 @@ def supervise(
                     local = event.get("overall")
                     if isinstance(local, (int, float)):
                         event["overall"] = (
-                            0.99 * (first * 100 + (stop - first) * local) / count
+                            0.99 * (offset * 100 + (stop - first) * local) / count
                         )
                     else:
-                        event["overall"] = first * 99 / count
+                        event["overall"] = offset * 99 / count
                 elif kind == "pool":
                     usage = event.get("usage", {})
                     event["usage"] = {
@@ -402,6 +421,8 @@ def supervise(
                     }
                 elif kind in ("pool-unavailable", "translation-failed"):
                     failed = True
+                    if kind == "translation-failed":
+                        failures.append(event.get("reason") or "请求失败")
                 elif kind == "exit":
                     continue
                 emit(event)
@@ -413,6 +434,12 @@ def supervise(
             ):
                 raise LayoutNumericError(
                     f"第 {index}/{total} 卷（第 {first + 1}–{stop} 页）版面检测返回无效数值，已保留完成卷"
+                )
+            if failures:
+                reasons = "、".join(dict.fromkeys(failures))[:100]
+                raise VolumeTranslationError(
+                    f"第 {index}/{total} 卷（第 {first + 1}–{stop} 页）有 {len(failures)} 个请求失败："
+                    f"{reasons}。已保留完成卷和请求缓存，请重试。"
                 )
             if code or failed:
                 raise RuntimeError(
@@ -472,6 +499,29 @@ def save_tracking(work, target, count):
 
 
 def translate_volumes(emit):
+    selection = os.environ.get("DPR_SELECTION")
+    if selection is None:
+        return _translate_volumes(emit, None)
+    if not selection:
+        raise VolumeTranslationError("缺少选页文件")
+    receipt = Path(selection + ".done")
+    receipt.unlink(missing_ok=True)
+    control = Path(os.environ["DPR_CONTROL"])
+    if not control.exists():
+        return 74
+    try:
+        result = _translate_volumes(emit, selection)
+    except Exception as exc:
+        if not control.exists():
+            return 74
+        raise VolumeTranslationError(f"选页处理失败：{exc}") from exc
+    if result == 0 and control.exists():
+        receipt.write_text("ok", encoding="ascii")
+        return 0
+    return 74
+
+
+def _translate_volumes(emit, selection):
     args = sys.argv.copy()
 
     def opt(flag):
@@ -483,47 +533,63 @@ def translate_volumes(emit):
     size = plan.get("pages", 50)
     budget = plan.get("memoryMiB", 4096)
     size = min(size, max(1, budget // 32))
-    with fitz.open(source) as doc:
+    with ExitStack() as stack, fitz.open(source) as doc:
         count = len(doc)
-        if count <= size:
+        if not selection and count <= size:
             return None
         if doc.needs_pass or not count:
             raise ValueError("文档无法分卷")
+        mode = None
+        bases = (None, None)
+        if selection:
+            mode, ranges, bases = read_selection(selection, count, size, stack, doc)
+        else:
+            ranges = [(i, min(i + size, count)) for i in range(0, count, size)]
+        selected = sum(stop - first for first, stop in ranges)
         source_id = digest(source)
-        engine = version("babeldoc")
-        control = json.loads(Path(os.environ["DPR_CONTROL"]).read_text(encoding="utf8"))
-        identity = key(
-            "volumes-v3",
-            source_id,
-            os.environ["DPR_PRIMARY"],
-            size,
-            engine,
-            bool(os.environ.get("DPR_LAYOUT_DIR")),
-            os.getenv("DPR_SPLIT_TOKENS"),
-            os.getenv("DPR_MAX_OUTPUT_TOKENS"),
-            plan.get("terms", {}),
-            [(x["id"], x["baseUrl"], x["model"]) for x in control["entries"]],
-        )
-        root = Path(os.environ["DPR_CHECKPOINTS"]) / "volumes" / identity
+        control_path = Path(os.environ["DPR_CONTROL"])
+        control = json.loads(control_path.read_text(encoding="utf8"))
+        archive = os.getenv("DPR_REPLAY") if not selection else None
+        if selection:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                dir=output, ignore_cleanup_errors=True
+            )))
+        else:
+            engine = version("babeldoc")
+            identity = key(
+                # Reuse verified full-document volumes from before replay was
+                # introduced. Missing replay coverage only blocks offline reflow.
+                "volumes-v3",
+                source_id,
+                os.environ["DPR_PRIMARY"],
+                size,
+                engine,
+                bool(os.environ.get("DPR_LAYOUT_DIR")),
+                os.getenv("DPR_SPLIT_TOKENS"),
+                os.getenv("DPR_MAX_OUTPUT_TOKENS"),
+                plan.get("terms", {}),
+                [(x["id"], x["baseUrl"], x["model"]) for x in control["entries"]],
+            )
+            root = Path(os.environ["DPR_CHECKPOINTS"]) / "volumes" / identity
         ledger = Ledger(root)
-        starts = list(range(0, count, size))
+        stack.callback(ledger.db.close)
+        completed = 0
         stats = {}
         start = time.monotonic()
         processed = 0
         resumed = 0
-        for index, first in enumerate(starts, 1):
+        for index, (first, stop) in enumerate(ranges, 1):
             if not Path(os.environ["DPR_CONTROL"]).exists():
                 return 74
-            stop = min(count, first + size)
             tracking = root / f"{first}.json"
             emit(
                 {
                     "kind": "volumes",
                     "part": index,
-                    "total": len(starts),
+                    "total": len(ranges),
                     "resumed": resumed,
                     "eta": round(
-                        (time.monotonic() - start) * (count - first) / processed
+                        (time.monotonic() - start) * (selected - completed) / processed
                     )
                     if processed
                     else None,
@@ -556,9 +622,18 @@ def translate_volumes(emit):
                         DPR_HEARTBEAT=str(folder / "alive"),
                         DPR_LAYOUT_DIR=temp if os.getenv("DPR_LAYOUT_DIR") else "",
                     )
+                    env["DPR_VOLUME_STOP"] = str(stop)
+                    if archive:
+                        env["DPR_REPLAY"] = str(root / "replay.sqlite")
+                    if mode:
+                        env["DPR_PAGE_MODE"] = mode
+                        if mode == "reflow":
+                            env["DPR_REBUILD_LAYOUT"] = "1"
+                        if "--working-dir" not in child:
+                            child.extend(["--working-dir", str(work)])
                     ahead = None
                     next_stop = min(count, stop + size)
-                    if stop < count and not ledger.valid(stop, next_stop):
+                    if not selection and stop < count and not ledger.valid(stop, next_stop):
                         ahead = NextVolume(source, stop, next_stop, index + 1, budget)
                     for attempt in range(2):
                         try:
@@ -570,10 +645,11 @@ def translate_volumes(emit):
                                 first,
                                 stop,
                                 index,
-                                len(starts),
-                                count,
+                                len(ranges),
+                                selected,
                                 stats,
                                 ahead,
+                                completed,
                             )
                             break
                         except LayoutNumericError:
@@ -589,14 +665,15 @@ def translate_volumes(emit):
                                     "type": "progress_start",
                                     "stage": "版面检测异常，正在用 CPU 重试",
                                     "part": index,
-                                    "totalParts": len(starts),
-                                    "overall": first * 99 / count,
+                                    "totalParts": len(ranges),
+                                    "overall": completed * 99 / selected,
                                 }
                             )
                             retry = folder / "cpu"
                             retry.mkdir()
                             if "--working-dir" in child:
-                                child[child.index("--working-dir") + 1] = str(retry)
+                                work = retry
+                                child[child.index("--working-dir") + 1] = str(work)
                             env.update(
                                 DPR_ONNX_DEVICE="cpu",
                                 DPR_REBUILD_LAYOUT="1",
@@ -610,6 +687,10 @@ def translate_volumes(emit):
                     ]
                     if not all(candidates):
                         raise RuntimeError(f"第 {index} 卷缺少中文或双语 PDF")
+                    if not control_path.exists():
+                        return 74
+                    if selection:
+                        validate_translation(doc, first, stop, candidates)
                     save_tracking(work, tracking, stop - first)
                     ledger.commit(first, stop, candidates)
                     if (
@@ -620,27 +701,28 @@ def translate_volumes(emit):
                     ):
                         ledger.stage(first, stop, "pool-changed")
                     processed += stop - first
+            completed += stop - first
             emit(
                 {
                     "kind": "progress",
                     "type": "progress_update",
                     "stage": "分卷已完成",
-                    "stageCurrent": stop,
-                    "stageTotal": count,
+                    "stageCurrent": completed,
+                    "stageTotal": selected,
                     "part": index,
-                    "totalParts": len(starts),
-                    "overall": stop * 99 / count,
-                    "stagePercent": stop * 100 / count,
+                    "totalParts": len(ranges),
+                    "overall": completed * 99 / selected,
+                    "stagePercent": completed * 100 / selected,
                 }
             )
             emit(
                 {
                     "kind": "volumes",
                     "part": index,
-                    "total": len(starts),
+                    "total": len(ranges),
                     "resumed": resumed,
                     "eta": round(
-                        (time.monotonic() - start) * (count - stop) / processed
+                        (time.monotonic() - start) * (selected - completed) / processed
                     )
                     if processed
                     else None,
@@ -659,11 +741,15 @@ def translate_volumes(emit):
             }
         )
         for n, kind in enumerate(KINDS):
+            if not control_path.exists():
+                return 74
             merge(
                 doc,
-                [ledger.paths(i)[n] for i in starts],
+                [ledger.paths(i)[n] for i, _ in ranges],
                 output / f"{source.stem}.zh-CN.{kind}.pdf",
                 n == 1,
+                bases[n],
+                ranges,
             )
         if "--working-dir" in args:
             directory = Path(opt("--working-dir")) / source.stem
@@ -672,20 +758,23 @@ def translate_volumes(emit):
                 "w", encoding="utf8"
             ) as file:
                 file.write('{"page":[')
-                for first in starts:
-                    if first:
+                cursor = 0
+                for first, stop in ranges:
+                    if cursor:
                         file.write(",")
+                    file.write("{}," * (first - cursor))
+                    cursor = stop
                     try:
                         data = json.loads(
                             (root / f"{first}.json").read_text(encoding="utf8")
                         )
-                        if not isinstance(data, list) or len(data) != min(
-                            size, count - first
-                        ):
+                        if not isinstance(data, list) or len(data) != stop - first:
                             raise ValueError()
                     except (OSError, ValueError):
-                        data = [{}] * min(size, count - first)
+                        data = [{}] * (stop - first)
                     file.write(json.dumps(data, ensure_ascii=False)[1:-1])
+                file.write(",{}" * (count - cursor))
                 file.write("]}")
-        ledger.db.close()
+        if archive and (root / "replay.sqlite").is_file():
+            shutil.copyfile(root / "replay.sqlite", archive)
         return 0
