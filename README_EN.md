@@ -23,9 +23,15 @@ Hold **Ctrl (or ⌘) and scroll** to zoom around the pointer from 10% to 300%. C
 
 Click **Ask with a screenshot** in the toolbar. Drag a rectangle on one page of the original, translation, bilingual PDF or either split pane. Type a question and send it. Redraw to adjust the crop or press Esc to cancel. The preview and attachment reflect the PDF’s current color mode. DSH sends the image with your question to the conversation and model. The plugin saves no copy in the paper library or notes. Only select content you are willing to share with the model. Text questions remain available on hosts without image support.
 
+## Proofread a translation
+
+Select a region on the translated side with the screenshot tool. Enter “修复这里” to choose a repair in chat or “保留代码原样，翻译所有注释” to translate comments while preserving code. This requires the local PDF translation environment. The reader may expand the selection to a complete block and send relevant source text, translated text and previews to the model. Full-page retranslation requires separate confirmation and may incur charges.
+
+Hold to compare, switch candidates or refine the preview in place. Accept publishes and activates a new version. Undo returns to the previous version. Older translations remain available in the version list. Reject discards the candidates. The original PDF stays intact.
+
 ## Install
 
-Current version **[v1.24.0](https://www.npmjs.com/package/@ggboy123/dsh-paper-reader)**. Supports dsh 0.2.x from 0.2.0-rc.2, 0.3.x from 0.3.0-rc.1, and 0.4.x from 0.4.0-rc.1.
+Current version **[v1.25.0](https://www.npmjs.com/package/@ggboy123/dsh-paper-reader)**. Supports dsh 0.2.x from 0.2.0-rc.2, 0.3.x from 0.3.0-rc.1, and 0.4.x from 0.4.0-rc.1.
 
 1. Sign in to the [DeepSeek desktop app](https://www.deepseek.com/download/), open **Plugins → Add plugin** in the sidebar and paste the package name.
 
@@ -54,18 +60,19 @@ dsh plugin --profile web add @ggboy123/dsh-paper-reader@latest
 
 ## Read in Chinese with the original layout
 
-Choose Off (default), On, or Model default in the reader's translation gear or translation settings. The preference applies to subsequent PDF, selected-page, batch and text selection translations without changing Harness chat. Unsupported models may still reason. Only reported reasoning usage appears in task statistics.
+Open **… → 翻译设置** (Translation settings) in the reader or **Settings → Paper Reader → Translation** to set translation reasoning to Off (default), On, or Model default. The preference applies to subsequent PDF, selected-page, batch and text selection translations without changing Harness chat. Unsupported models may still reason. Only reported reasoning usage appears in task statistics.
 
 Recognized Chinese translation batches use shorter instructions and reuse identical text with the same layout label within the batch. Optional cross-model reuse is off by default. It can mix translation styles by reusing identical requests indexed by this version in the same document. Explicit retranslation bypasses translation caches.
 
 Choose **原文 ▾ → 翻译全文为中文** (Original → Translate the full paper into Chinese). Review the model and cost notice, then click **开始翻译** (Start translation). On first use, the plugin sets up BabelDOC and translates the PDF using the current Harness model by default. It keeps the original file, so you can switch back to check figure captions, formulas and terminology.
 
-This fork enables [experimental BabelDOC layout](docs/evidence/babeldoc/README.md) by default in compatible managed Windows x64 environments. It improves contents pages, headers, covers, glossaries and Chinese emphasis. Retranslate existing PDFs to create a new version. See [source and opt-out instructions](runtime/babeldoc-layout/README.md).
+The plugin enables [experimental BabelDOC layout](docs/evidence/babeldoc/README.md) by default in compatible managed Windows x64 environments. It improves contents pages, headers, covers, glossaries and Chinese emphasis. Choose **新建翻译版本** (New translation version) to apply the new layout to a previously translated PDF. See [source and opt-out instructions](runtime/babeldoc-layout/README.md).
 
 | Goal | How to do it |
 | --- | --- |
 | Look up a sentence | Select text in the original, the left split pane or the left half of a bilingual page, then click **翻译**. |
 | Read the full paper | Choose **Chinese** to read a translated PDF that keeps columns and figures in place where possible. |
+| Translate several papers | Open **Library → ⋯ → Batch translate & queue**, select untranslated papers, check the model and click **Add to queue**. After restarting DSH, return to the same library and click **Resume**. |
 | Compare paragraphs | Once the translation is ready, use **Split view** for two synchronized panes. **Bilingual view** places both languages on one wide PDF page. |
 | Translate selected pages | Open **原文 ▾ → 选页翻译** and enter physical PDF pages, e.g. `80-120, 150`. Fill skips translated pages. Other pages keep their existing translations or the original, preserving page numbers. |
 | Repair a translation | **译文版本 → 版本重译** creates a new version and preserves the original and defaults to its recorded pages. Confirm whether to include untranslated pages each time. Retranslation calls the model again. Reflow uses only the local translation archive and stops if records are missing. Older versions without coverage require manual selection. Both output PDFs are required. |
